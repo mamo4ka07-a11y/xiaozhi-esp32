@@ -5,7 +5,8 @@
         {
             "name": "bread-compact-wifi-lcd",
             "sdkconfig_append": [
-                "CONFIG_LCD_ILI9341_240X320_NO_IPS=y"
+                "CONFIG_LCD_ILI9341_240X320_NO_IPS=y",
+                "CONFIG_USE_EMOTE_MESSAGE_STYLE=y"
             ]
         }
     ]
