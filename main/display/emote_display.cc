@@ -57,12 +57,6 @@ static bool OnFlushIoReady(const esp_lcd_panel_io_handle_t panel_io,
     return true;
 }
 
-// Flush bookkeeping, so that a display which has stopped flushing can be noticed.
-//
-// Nothing in the tree watches the render task: no task is subscribed to the task watchdog and
-// CONFIG_ESP_TASK_WDT_PANIC is off, and a task blocked on an event group yields the CPU, so the
-// idle-task watchdog sees nothing wrong. These two values are the minimum a board needs to tell
-// a live display from a wedged one.
 static std::atomic<uint32_t> s_flush_count{0};
 static std::atomic<int64_t> s_last_flush_us{0};
 
@@ -71,17 +65,6 @@ static void OnFlushCallback(int x_start, int y_start, int x_end, int y_end, cons
                             emote_handle_t handle) {
     esp_lcd_panel_handle_t panel = (esp_lcd_panel_handle_t)emote_get_user_data(handle);
 
-    // Every exit from here must end in a flush-finished report, one way or the other.
-    //
-    // The renderer clears the flush-done bit, calls this, then waits on that bit with
-    // portMAX_DELAY (esp_emote_gfx, gfx_render.c) - and the only thing that sets it is
-    // emote_notify_flush_finished, which is reached only from the panel's on_color_trans_done
-    // callback. So a block that never reaches the bus is not a dropped frame: the render task
-    // waits for it forever, holding the graphics lock, and every caller of gfx_emote_lock
-    // queues up behind it. The device keeps answering pings and WebSocket pongs the whole
-    // time, because those are other tasks - so it looks alive and the screen is simply frozen
-    // on one frame. Reporting completion here is safe: the bit is set before the renderer
-    // reaches its wait, and a pre-set bit makes that wait return at once.
     if (panel == nullptr) {
         emote_notify_flush_finished(handle);
         return;
@@ -107,7 +90,7 @@ uint32_t GetFlushCount() {
 int64_t GetMicrosecondsSinceLastFlush() {
     int64_t last = s_last_flush_us.load(std::memory_order_relaxed);
     if (last == 0) {
-        return -1;  // nothing has been flushed yet; not the same as "a long time ago"
+        return -1;
     }
     return esp_timer_get_time() - last;
 }
@@ -187,10 +170,6 @@ bool EmoteDisplay::SetEmotion(const char* const emotion) {
     if (emote_handle_ == nullptr || emotion == nullptr || strlen(emotion) == 0) {
         return false;
     }
-    // The result was already being produced and discarded. An emotion the mounted asset pack
-    // does not carry fails inside emote_set_emoji_animation, and callers had no way to find
-    // out: an MCP tool, a server-driven emotion or a board's own avatar mapping all saw the
-    // same silence as a success.
     esp_err_t err = emote_set_anim_emoji(emote_handle_, emotion);
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "emotion \"%s\" not set: %s", emotion, esp_err_to_name(err));
@@ -220,16 +199,17 @@ void EmoteDisplay::SetStatus(const char* const status) {
     ESP_LOGI(TAG, "SetStatus: %s", status);
     if (emote_handle_ && status && strlen(status) > 0) {
         if (std::strcmp(status, Lang::Strings::LISTENING) == 0) {
+            SetEmotion("neutral");
             emote_set_event_msg(emote_handle_, EMOTE_MGR_EVT_LISTEN, NULL);
         } else if (std::strcmp(status, Lang::Strings::STANDBY) == 0) {
+            SetEmotion("relaxed");
             emote_set_event_msg(emote_handle_, EMOTE_MGR_EVT_IDLE, NULL);
         } else if (std::strcmp(status, Lang::Strings::SPEAKING) == 0) {
+            SetEmotion("neutral");
             emote_set_event_msg(emote_handle_, EMOTE_MGR_EVT_SPEAK, NULL);
         } else if (std::strcmp(status, Lang::Strings::ERROR) == 0) {
             emote_set_event_msg(emote_handle_, EMOTE_MGR_EVT_SET, NULL);
         } else {
-            // Surface board/feature status text (e.g. audio-test countdown, network
-            // setup) that has no dedicated emote state, instead of dropping it.
             emote_set_event_msg(emote_handle_, EMOTE_MGR_EVT_SYS, status);
         }
     }
@@ -311,8 +291,6 @@ void EmoteDisplay::Unlock() {}
 bool EmoteDisplay::StopAnimDialog() {
     ESP_LOGI(TAG, "StopAnimDialog");
     if (emote_handle_) {
-        // esp_err_t, where ESP_OK is 0: returned as bool it reports false on success and true on
-        // failure. GetAssetData and SetEmotion compare against ESP_OK for the same reason.
         return emote_stop_anim_dialog(emote_handle_) == ESP_OK;
     }
     return false;
