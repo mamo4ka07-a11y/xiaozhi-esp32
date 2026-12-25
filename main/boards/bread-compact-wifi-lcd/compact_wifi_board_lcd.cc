@@ -143,11 +143,11 @@ private:
         config.pin_href = CAM_PIN_HREF;
         config.pin_pclk = CAM_PIN_PCLK;
 
-        config.xclk_freq_hz = 20000000;
+        config.xclk_freq_hz = 10000000; // 10 МГц для стабильной и холодной работы OV5640
         config.ledc_timer = LEDC_TIMER_0;
         config.ledc_channel = LEDC_CHANNEL_0;
-        config.pixel_format = PIXFORMAT_GRAYSCALE;
-        config.frame_size = FRAMESIZE_QQVGA;
+        config.pixel_format = PIXFORMAT_RGB565; // Нативный формат OV5640
+        config.frame_size = FRAMESIZE_QQVGA;    // 160x120
         config.jpeg_quality = 12;
         config.fb_count = 1;
         config.fb_location = CAMERA_FB_IN_PSRAM;
@@ -164,7 +164,7 @@ private:
 
         xTaskCreatePinnedToCore([](void* arg) {
             auto* self = static_cast<CompactWifiBoardLCD*>(arg);
-            const size_t frame_bytes = 160 * 120;
+            const size_t frame_bytes = 160 * 120 * 2;
             uint8_t* prev_frame = (uint8_t*)heap_caps_malloc(frame_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
             if (!prev_frame) {
                 vTaskDelete(NULL);
@@ -176,7 +176,7 @@ private:
             int64_t wake_smile_until_us = 0;
 
             while (true) {
-                vTaskDelay(pdMS_TO_TICKS(500));
+                vTaskDelay(pdMS_TO_TICKS(2000)); // Опрос раз в 2 секунды, чтобы камера не грелась
                 auto& app = Application::GetInstance();
                 if (app.GetDeviceState() != kDeviceStateIdle) {
                     last_motion_us = esp_timer_get_time();
@@ -189,18 +189,19 @@ private:
 
                 if (fb->len == frame_bytes) {
                     if (has_prev) {
-                        int changed_pixels = 0;
-                        for (size_t i = 0; i < frame_bytes; i += 4) {
-                            if (abs((int)fb->buf[i] - (int)prev_frame[i]) > 25) {
-                                changed_pixels++;
+                        int changed_bytes = 0;
+                        for (size_t i = 0; i < frame_bytes; i += 8) {
+                            if (abs((int)fb->buf[i] - (int)prev_frame[i]) > 35) {
+                                changed_bytes++;
                             }
                         }
                         int64_t now = esp_timer_get_time();
-                        if (changed_pixels > 180) {
+                        if (changed_bytes > 180) {
                             last_motion_us = now;
                             if (is_sleeping) {
                                 is_sleeping = false;
-                                wake_smile_until_us = now + 3000000LL;
+                                wake_smile_until_us = now + 4000000LL;
+                                ESP_LOGI(TAG, "Presence: HAPPY (motion detected)");
                                 if (self->display_) {
                                     self->display_->SetEmotion("happy");
                                 }
@@ -219,6 +220,7 @@ private:
                             }
                             if (!is_sleeping && (now - last_motion_us) > 15000000LL) {
                                 is_sleeping = true;
+                                ESP_LOGI(TAG, "Presence: SLEEPY (no motion)");
                                 if (self->display_) {
                                     self->display_->SetEmotion("sleepy");
                                 }
@@ -249,20 +251,19 @@ private:
     }
 
 public:
-    CompactWifiBoardLCD() :
-        boot_button_(BOOT_BUTTON_GPIO) {
-        InitializeSpi();
-        InitializeLcdDisplay();
-        InitializeButtons();
-        InitializeTools();
-        InitializeCamera();
-        if (DISPLAY_BACKLIGHT_PIN != GPIO_NUM_NC) {
-            GetBacklight()->RestoreBrightness();
-        }
-    }
-
-    virtual Led* GetLed() override {
-        static SingleLed led(BUILTIN_LED_GPIO);
+CompactWifiBoardLCD() :
+boot_button_(BOOT_BUTTON_GPIO) {
+InitializeSpi();
+InitializeLcdDisplay();
+InitializeButtons();
+InitializeTools();
+InitializeCamera();
+if (DISPLAY_BACKLIGHT_PIN != GPIO_NUM_NC) {
+GetBacklight()->RestoreBrightness();
+}
+}
+virtual Led* GetLed() override {
+static SingleLed led(BUILTIN_LED_GPIO);
 return &led;
 }
 virtual AudioCodec* GetAudioCodec() override {
