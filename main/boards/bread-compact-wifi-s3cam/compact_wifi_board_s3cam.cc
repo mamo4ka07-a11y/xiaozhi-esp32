@@ -11,11 +11,17 @@
 #include "esp32_camera.h"
 
 #include <esp_log.h>
+#include <esp_camera.h>
+#include <esp_timer.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
 #include <driver/i2c_master.h>
 #include <esp_lcd_panel_vendor.h>
 #include <esp_lcd_panel_io.h>
 #include <esp_lcd_panel_ops.h>
 #include <driver/spi_common.h>
+#include <stdlib.h>
+#include <string.h>
 
 #if defined(LCD_TYPE_ILI9341_SERIAL)
 #include "esp_lcd_ili9341.h"
@@ -24,7 +30,6 @@
 #if defined(LCD_TYPE_GC9A01_SERIAL)
 #include "esp_lcd_gc9a01.h"
 static const gc9a01_lcd_init_cmd_t gc9107_lcd_init_cmds[] = {
-    //  {cmd, { data }, data_size, delay_ms}
     {0xfe, (uint8_t[]){0x00}, 0, 0},
     {0xef, (uint8_t[]){0x00}, 0, 0},
     {0xb0, (uint8_t[]){0xc0}, 1, 0},
@@ -57,17 +62,16 @@ static const gc9a01_lcd_init_cmd_t gc9107_lcd_init_cmds[] = {
     {0xba, (uint8_t[]){0xFF, 0xFF}, 2, 0},
 };
 #endif
- 
+
 #define TAG "CompactWifiBoardS3Cam"
 
 class CompactWifiBoardS3Cam : public WifiBoard {
 private:
- 
     Button boot_button_;
 #ifndef CONFIG_BREAD_COMPACT_WIFI_CAM_DISABLE_LCD
     LcdDisplay* display_;
 #endif
-    Esp32Camera* camera_;
+    Esp32Camera* camera_ = nullptr;
 
 #ifndef CONFIG_BREAD_COMPACT_WIFI_CAM_DISABLE_LCD
     void InitializeSpi() {
@@ -84,7 +88,6 @@ private:
     void InitializeLcdDisplay() {
         esp_lcd_panel_io_handle_t panel_io = nullptr;
         esp_lcd_panel_handle_t panel = nullptr;
-        // 液晶屏控制IO初始化
         ESP_LOGD(TAG, "Install panel IO");
         esp_lcd_panel_io_spi_config_t io_config = {};
         io_config.cs_gpio_num = DISPLAY_CS_PIN;
@@ -96,7 +99,6 @@ private:
         io_config.lcd_param_bits = 8;
         ESP_ERROR_CHECK(esp_lcd_new_panel_io_spi(SPI3_HOST, &io_config, &panel_io));
 
-        // 初始化液晶屏驱动芯片
         ESP_LOGD(TAG, "Install LCD driver");
         esp_lcd_panel_dev_config_t panel_config = {};
         panel_config.reset_gpio_num = DISPLAY_RST_PIN;
@@ -108,25 +110,23 @@ private:
         ESP_ERROR_CHECK(esp_lcd_new_panel_gc9a01(panel_io, &panel_config, &panel));
         gc9a01_vendor_config_t gc9107_vendor_config = {
             .init_cmds = gc9107_lcd_init_cmds,
-            .init_cmds_size = sizeof(gc9107_lcd_init_cmds) / sizeof(gc9a01_lcd_init_cmd_t),
-        };        
+            .init_cmds_size = sizeof(gc9107_lcd_init_cmds) / sizeof(gc9a01_lcd_init_cmds[0]),
+        };
 #else
         ESP_ERROR_CHECK(esp_lcd_new_panel_st7789(panel_io, &panel_config, &panel));
 #endif
-        
-        esp_lcd_panel_reset(panel);
 
+        esp_lcd_panel_reset(panel);
         esp_lcd_panel_init(panel);
         esp_lcd_panel_invert_color(panel, DISPLAY_INVERT_COLOR);
         esp_lcd_panel_swap_xy(panel, DISPLAY_SWAP_XY);
         esp_lcd_panel_mirror(panel, DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y);
-#ifdef  LCD_TYPE_GC9A01_SERIAL
+#ifdef LCD_TYPE_GC9A01_SERIAL
         panel_config.vendor_config = &gc9107_vendor_config;
 #endif
         display_ = new SpiLcdDisplay(panel_io, panel,
                                     DISPLAY_WIDTH, DISPLAY_HEIGHT, DISPLAY_OFFSET_X, DISPLAY_OFFSET_Y, DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y, DISPLAY_SWAP_XY);
     }
-
 #endif
 
     void InitializeCamera() {
@@ -148,14 +148,102 @@ private:
         config.sccb_i2c_port = 0;
         config.pin_pwdn = CAMERA_PIN_PWDN;
         config.pin_reset = CAMERA_PIN_RESET;
-        config.xclk_freq_hz = XCLK_FREQ_HZ;
+        config.xclk_freq_hz = 10000000;
+        config.ledc_timer = LEDC_TIMER_0;
+        config.ledc_channel = LEDC_CHANNEL_0;
         config.pixel_format = PIXFORMAT_RGB565;
-        config.frame_size = FRAMESIZE_VGA;
+        config.frame_size = FRAMESIZE_QQVGA;
         config.jpeg_quality = 12;
         config.fb_count = 1;
         config.fb_location = CAMERA_FB_IN_PSRAM;
-        config.grab_mode = CAMERA_GRAB_WHEN_EMPTY;
-        camera_ = new Esp32Camera(config);
+        config.grab_mode = CAMERA_GRAB_LATEST;
+
+        esp_err_t err = esp_camera_init(&config);
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "Camera init failed (0x%x), presence detector disabled", err);
+            return;
+        }
+        ESP_LOGI(TAG, "Camera initialized for presence detection");
+
+        xTaskCreatePinnedToCore([](void* arg) {
+            auto* self = static_cast<CompactWifiBoardS3Cam*>(arg);
+            const size_t frame_bytes = 160 * 120 * 2;
+            uint8_t* prev_frame = (uint8_t*)heap_caps_malloc(frame_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+            if (!prev_frame) {
+                vTaskDelete(NULL);
+                return;
+            }
+            bool has_prev = false;
+            bool is_sleeping = false;
+            int64_t last_motion_us = esp_timer_get_time();
+            int64_t wake_smile_until_us = 0;
+
+            while (true) {
+                vTaskDelay(pdMS_TO_TICKS(4000));
+                auto& app = Application::GetInstance();
+                if (app.GetDeviceState() != kDeviceStateIdle) {
+                    last_motion_us = esp_timer_get_time();
+                    is_sleeping = false;
+                    continue;
+                }
+
+                camera_fb_t* fb = esp_camera_fb_get();
+                if (!fb) continue;
+
+                if (fb->len == frame_bytes) {
+                    if (has_prev) {
+                        int changed_bytes = 0;
+                        for (size_t i = 0; i < frame_bytes; i += 8) {
+                            if (abs((int)fb->buf[i] - (int)prev_frame[i]) > 35) {
+                                changed_bytes++;
+                            }
+                        }
+                        int64_t now = esp_timer_get_time();
+                        if (changed_bytes > 180) {
+                            last_motion_us = now;
+                            if (is_sleeping) {
+                                is_sleeping = false;
+                                wake_smile_until_us = now + 4000000LL;
+                                ESP_LOGI(TAG, "Presence: HAPPY (motion detected)");
+#ifndef CONFIG_BREAD_COMPACT_WIFI_CAM_DISABLE_LCD
+                                if (self->display_) {
+                                    self->display_->SetEmotion("happy");
+                                }
+#endif
+                            } else if (wake_smile_until_us > 0 && now > wake_smile_until_us) {
+                                wake_smile_until_us = 0;
+#ifndef CONFIG_BREAD_COMPACT_WIFI_CAM_DISABLE_LCD
+                                if (self->display_) {
+                                    self->display_->SetEmotion("neutral");
+                                }
+#endif
+                            }
+                        } else {
+                            if (wake_smile_until_us > 0 && now > wake_smile_until_us) {
+                                wake_smile_until_us = 0;
+#ifndef CONFIG_BREAD_COMPACT_WIFI_CAM_DISABLE_LCD
+                                if (self->display_) {
+                                    self->display_->SetEmotion("neutral");
+                                }
+#endif
+                            }
+                            if (!is_sleeping && (now - last_motion_us) > 15000000LL) {
+                                is_sleeping = true;
+                                ESP_LOGI(TAG, "Presence: SLEEPY (no motion)");
+#ifndef CONFIG_BREAD_COMPACT_WIFI_CAM_DISABLE_LCD
+                                if (self->display_) {
+                                    self->display_->SetEmotion("sleepy");
+                                }
+#endif
+                            }
+                        }
+                    }
+                    memcpy(prev_frame, fb->buf, frame_bytes);
+                    has_prev = true;
+                }
+                esp_camera_fb_return(fb);
+            }
+        }, "cam_presence", 4096, this, 2, NULL, 1);
     }
 
     void InitializeButtons() {
@@ -165,60 +253,52 @@ private:
                 EnterWifiConfigMode();
                 return;
             }
-            app.ToggleChatState();
-        });
-    }
-
+app.ToggleChatState();
+});
+}
 public:
-    CompactWifiBoardS3Cam() :
-        boot_button_(BOOT_BUTTON_GPIO) {
+CompactWifiBoardS3Cam() :
+boot_button_(BOOT_BUTTON_GPIO) {
 #ifndef CONFIG_BREAD_COMPACT_WIFI_CAM_DISABLE_LCD
-        InitializeSpi();
-        InitializeLcdDisplay();
+InitializeSpi();
+InitializeLcdDisplay();
 #endif
-        InitializeButtons();
-        InitializeCamera();
+InitializeButtons();
+InitializeCamera();
 #ifndef CONFIG_BREAD_COMPACT_WIFI_CAM_DISABLE_LCD
-        if (DISPLAY_BACKLIGHT_PIN != GPIO_NUM_NC) {
-            GetBacklight()->RestoreBrightness();
-        }
+if (DISPLAY_BACKLIGHT_PIN != GPIO_NUM_NC) {
+GetBacklight()->RestoreBrightness();
+}
 #endif
-
-    }
-
-    virtual Led* GetLed() override {
-        static SingleLed led(BUILTIN_LED_GPIO);
-        return &led;
-    }
-
-    virtual AudioCodec* GetAudioCodec() override {
+}
+virtual Led* GetLed() override {
+static SingleLed led(BUILTIN_LED_GPIO);
+return &led;
+}
+virtual AudioCodec* GetAudioCodec() override {
 #ifdef AUDIO_I2S_METHOD_SIMPLEX
-        static NoAudioCodecSimplex audio_codec(AUDIO_INPUT_SAMPLE_RATE, AUDIO_OUTPUT_SAMPLE_RATE,
-            AUDIO_I2S_SPK_GPIO_BCLK, AUDIO_I2S_SPK_GPIO_LRCK, AUDIO_I2S_SPK_GPIO_DOUT, AUDIO_I2S_MIC_GPIO_SCK, AUDIO_I2S_MIC_GPIO_WS, AUDIO_I2S_MIC_GPIO_DIN);
+static NoAudioCodecSimplex audio_codec(AUDIO_INPUT_SAMPLE_RATE, AUDIO_OUTPUT_SAMPLE_RATE,
+AUDIO_I2S_SPK_GPIO_BCLK, AUDIO_I2S_SPK_GPIO_LRCK, AUDIO_I2S_SPK_GPIO_DOUT, AUDIO_I2S_MIC_GPIO_SCK, AUDIO_I2S_MIC_GPIO_WS, AUDIO_I2S_MIC_GPIO_DIN);
 #else
-        static NoAudioCodecDuplex audio_codec(AUDIO_INPUT_SAMPLE_RATE, AUDIO_OUTPUT_SAMPLE_RATE,
-            AUDIO_I2S_GPIO_BCLK, AUDIO_I2S_GPIO_WS, AUDIO_I2S_GPIO_DOUT, AUDIO_I2S_GPIO_DIN);
+static NoAudioCodecDuplex audio_codec(AUDIO_INPUT_SAMPLE_RATE, AUDIO_OUTPUT_SAMPLE_RATE,
+AUDIO_I2S_GPIO_BCLK, AUDIO_I2S_GPIO_WS, AUDIO_I2S_GPIO_DOUT, AUDIO_I2S_GPIO_DIN);
 #endif
-        return &audio_codec;
-    }
-
+return &audio_codec;
+}
 #ifndef CONFIG_BREAD_COMPACT_WIFI_CAM_DISABLE_LCD
-    virtual Display* GetDisplay() override {
-        return display_;
-    }
-
-    virtual Backlight* GetBacklight() override {
-        if (DISPLAY_BACKLIGHT_PIN != GPIO_NUM_NC) {
-            static PwmBacklight backlight(DISPLAY_BACKLIGHT_PIN, DISPLAY_BACKLIGHT_OUTPUT_INVERT);
-            return &backlight;
-        }
-        return nullptr;
-    }
+virtual Display* GetDisplay() override {
+return display_;
+}
+virtual Backlight* GetBacklight() override {
+if (DISPLAY_BACKLIGHT_PIN != GPIO_NUM_NC) {
+static PwmBacklight backlight(DISPLAY_BACKLIGHT_PIN, DISPLAY_BACKLIGHT_OUTPUT_INVERT);
+return &backlight;
+}
+return nullptr;
+}
 #endif
-
-    virtual Camera* GetCamera() override {
-        return camera_;
-    }
+virtual Camera* GetCamera() override {
+return camera_;
+}
 };
-
 DECLARE_BOARD(CompactWifiBoardS3Cam);
